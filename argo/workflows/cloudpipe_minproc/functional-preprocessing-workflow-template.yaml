@@ -486,7 +486,7 @@ spec:
       karpenter.sh/nodepool: cpu-heavy-nodepool
 
     script:
-      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/afni@sha256:7e57fc87a24774898613f7126afdc02f3683d0fd2aae3b11d827b465a2641705"
+      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/afni@sha256:d5ed510bd9112c60fe1846644ec7f423108dbb62bc7d5e3f7167a01f846fdcc2"
       imagePullPolicy: IfNotPresent
 
       resources:
@@ -545,7 +545,7 @@ spec:
         # resolves against the *caller* — an undefined parameter there would
         # break the image ref itself rather than just its provenance.
         - name: CLOUDPIPE_IMAGE
-          value: "{{workflow.parameters.ecr-registry}}/cloudpipe/afni@sha256:7e57fc87a24774898613f7126afdc02f3683d0fd2aae3b11d827b465a2641705"
+          value: "{{workflow.parameters.ecr-registry}}/cloudpipe/afni@sha256:d5ed510bd9112c60fe1846644ec7f423108dbb62bc7d5e3f7167a01f846fdcc2"
 
         # Single source of truth for the CPU request: the driver derives
         # --threads / ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS from this rather
