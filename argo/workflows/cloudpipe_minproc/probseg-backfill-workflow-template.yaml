@@ -113,7 +113,7 @@ spec:
     nodeSelector:
       karpenter.sh/nodepool: cpu-heavy-nodepool
     container:
-      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/afni@sha256:7e57fc87a24774898613f7126afdc02f3683d0fd2aae3b11d827b465a2641705"
+      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/afni@sha256:d5ed510bd9112c60fe1846644ec7f423108dbb62bc7d5e3f7167a01f846fdcc2"
       imagePullPolicy: IfNotPresent
       command: [/entrypoint.sh, python, -u, /app/probseg_backfill.py]
       args:
@@ -137,7 +137,7 @@ spec:
         # Provenance for the TissueQC row's image_tag; repeats the image ref above
         # so build-images.yaml's re-pin rewrites both together.
         - name: CLOUDPIPE_IMAGE
-          value: "{{workflow.parameters.ecr-registry}}/cloudpipe/afni@sha256:7e57fc87a24774898613f7126afdc02f3683d0fd2aae3b11d827b465a2641705"
+          value: "{{workflow.parameters.ecr-registry}}/cloudpipe/afni@sha256:d5ed510bd9112c60fe1846644ec7f423108dbb62bc7d5e3f7167a01f846fdcc2"
         - name: ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS
           value: "2"
       resources:

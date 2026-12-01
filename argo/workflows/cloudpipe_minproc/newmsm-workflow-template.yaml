@@ -204,7 +204,7 @@ spec:
     nodeSelector:
       karpenter.sh/nodepool: cpu-light-nodepool
     script:
-      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/python@sha256:302613557e5fbad1e0d4ec0ede67503f2cb5012e2be000ee92fb28ba70b52739"
+      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/python@sha256:29de53c8642ef192ecdc8b3e20a1b8e048126092a1cd4b4815827fcaead0032d"
       imagePullPolicy: IfNotPresent
       resources:
         requests:
@@ -401,7 +401,7 @@ spec:
           mountPath: /workspace
       containers:
         - name: prep
-          image: "{{workflow.parameters.ecr-registry}}/cloudpipe/workbench@sha256:60aeff7db03e845af0d9f480190df4787c1541cc5725ee3c86a831cad5b1134b"
+          image: "{{workflow.parameters.ecr-registry}}/cloudpipe/workbench@sha256:43f785dfea00a9bc6853707f3cf89f8aa10f2e54324039b50cd39749326e8bab"
           imagePullPolicy: IfNotPresent
           resources:
             requests:
@@ -476,7 +476,7 @@ spec:
             - --verbose
 
         - name: main
-          image: "{{workflow.parameters.ecr-registry}}/cloudpipe/workbench@sha256:60aeff7db03e845af0d9f480190df4787c1541cc5725ee3c86a831cad5b1134b"
+          image: "{{workflow.parameters.ecr-registry}}/cloudpipe/workbench@sha256:43f785dfea00a9bc6853707f3cf89f8aa10f2e54324039b50cd39749326e8bab"
           imagePullPolicy: IfNotPresent
           dependencies: [register-l, register-r]
           resources:
