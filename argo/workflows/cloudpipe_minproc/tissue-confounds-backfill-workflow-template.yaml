@@ -113,7 +113,7 @@ spec:
     nodeSelector:
       karpenter.sh/nodepool: cpu-heavy-nodepool
     container:
-      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/afni@sha256:7e57fc87a24774898613f7126afdc02f3683d0fd2aae3b11d827b465a2641705"
+      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/afni@sha256:7343f4a9341ccb62f0f91f52fbb70990cfc7dc6d9e5ef3f650d0666359b09169"
       imagePullPolicy: IfNotPresent
       command: [/entrypoint.sh, python, -u, /app/tissue_confounds_backfill.py]
       args:
