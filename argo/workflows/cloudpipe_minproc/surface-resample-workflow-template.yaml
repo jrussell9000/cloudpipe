@@ -291,7 +291,7 @@ spec:
       # unpinned ref. build-images.yaml's re-pin step matches `sha-*|latest` and
       # rewrites this to sha-<commit> once the first build lands, and only after
       # confirming that tag actually reached the registry.
-      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/workbench@sha256:60aeff7db03e845af0d9f480190df4787c1541cc5725ee3c86a831cad5b1134b"
+      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/workbench@sha256:43f785dfea00a9bc6853707f3cf89f8aa10f2e54324039b50cd39749326e8bab"
       imagePullPolicy: IfNotPresent
 
       resources:

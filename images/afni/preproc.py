@@ -41,13 +41,14 @@ Stages:
      then read the result back against the warp       (fails the run on mismatch)
   6. Confound estimation
 
-Masking is applied after warping rather than before to avoid Gibbs ringing
-artifacts at the cortical boundary.  Applying a hard binary mask in native
-space creates a steep edge that LanczosWindowedSinc interpolation treats as
-high-frequency content, producing ringing ripples just inside/outside the
-cortex after warping.  Instead the unmasked BOLD is warped with Lanczos, then
-the mask is warped separately with NearestNeighbor (preserving binary values),
-and the writer zeroes non-brain voxels in MNI space as it writes each frame.
+Masking is applied after warping rather than before to avoid ringing at the
+brain boundary.  Applying a hard binary mask in native space creates a steep
+edge that cubic B-spline interpolation, like any higher-order kernel, treats as
+high-frequency content, producing over- and undershoot just inside/outside the
+brain after warping.  Instead the unmasked BOLD is warped with cubic B-spline
+(Stage 3), then the mask is warped separately with nearest-neighbour (Stage 4,
+preserving binary values), and the writer zeroes non-brain voxels in MNI space
+as it writes each frame.
 
 Registration inputs (bold2t1w affine, t1w2mni affine + warp) are produced
 upstream by bold_to_t1w.py and fst1w_to_mni.py respectively.
