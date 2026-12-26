@@ -172,12 +172,13 @@ def group_by_schema_version(records: list[dict]) -> dict[str, list[dict]]:
     return groups
 
 
-def build_table(records: list[dict]):
+def build_table(records: list[dict], table_name: str | None = None):
     """Build a pyarrow.Table from one schema_version's records.
 
     No explicit pyarrow.schema(...) is constructed by hand — pyarrow's own
-    type inference from the dict list is trusted for the column TYPES. The
-    column SET is not left to it: from_pylist takes its columns from the first
+    type inference from the dict list is trusted for the column TYPES, with
+    one correction (cast_to_declared, when `table_name` is given). The column
+    SET is not left to it: from_pylist takes its columns from the first
     record's keys only, and one schema_version's records do not all carry the
     same keys (FuncQC's surf_*/subcort_* exist only on `--emit both` runs, at
     the same "1.1" as volumetric-only ones). So every record is padded to the
@@ -186,7 +187,30 @@ def build_table(records: list[dict]):
     import pyarrow as pa
 
     columns = list(dict.fromkeys(k for rec in records for k in rec))
-    return pa.Table.from_pylist([{k: rec.get(k) for k in columns} for rec in records])
+    table = pa.Table.from_pylist([{k: rec.get(k) for k in columns} for rec in records])
+    return cast_to_declared(table, table_name) if table_name else table
+
+
+def cast_to_declared(table, table_name: str):
+    """Cast each integer column that Glue declares `double` to float64.
+
+    Inference types a column by its values, so a day on which every value of a
+    double column is integral (Kubecost's `0` GPU cost on a CPU-only day, say)
+    writes it as INT64, and Athena then fails every read of that column with
+    HIVE_BAD_DATA. That had happened to 86 cost files by 2026-12-25. It is the
+    only mismatch inference produces that Athena cannot read: an INT64 column
+    Glue declares `int` reads fine, and so does an all-null column, so neither
+    is touched. The declarations come from glue_double_columns.py, generated
+    from terraform/modules/metrics/main.tf.
+    """
+    import pyarrow as pa
+    from glue_double_columns import DOUBLE_COLUMNS
+
+    doubles = DOUBLE_COLUMNS.get(table_name, frozenset())
+    for i, field in enumerate(table.schema):
+        if field.name in doubles and pa.types.is_integer(field.type):
+            table = table.set_column(i, field.name, table.column(i).cast(pa.float64()))
+    return table
 
 
 def write_parquet_to_s3(
@@ -289,7 +313,8 @@ def repair_orphan_partitions(
             )
             continue
 
-        write_parquet_to_s3(s3_client, schema.empty_table(), bucket, key)
+        empty = cast_to_declared(schema.empty_table(), table_name)
+        write_parquet_to_s3(s3_client, empty, bucket, key)
         neutralized.append(key)
         log.warning(
             "Neutralized orphan compacted partition %s: schema_version=%s no longer "
@@ -433,7 +458,7 @@ def compact_prefix_dt(
 
     counts = {}
     for version, group_records in groups.items():
-        table = build_table(group_records)
+        table = build_table(group_records, table_name)
         key = compacted_key(table_name, dt, version)
         write_parquet_to_s3(s3_client, table, bucket, key)
         counts[version] = len(group_records)

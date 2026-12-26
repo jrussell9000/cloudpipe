@@ -44,11 +44,12 @@
 #      is notified if an organizational policy change removes them (finding N3).
 #
 # Deliberately NOT managed here: the GuardDuty detector, the Security Hub hub, the
-# standards subscriptions, and the pre-existing rule/Lambda/topic. Adopting those
-# is POA&M P3-1b and needs a `terraform import`, not a fresh declaration — a bare
-# `resource` block for an existing detector would fail the apply, and getting it
-# wrong risks disabling live detection. The `check` block at the bottom asserts
-# the detector still exists without claiming ownership of it.
+# standards subscriptions, and the pre-existing rule/Lambda/topic. The detector
+# cannot be adopted: it is organization-managed (a delegated administrator
+# account owns it and its feature set), so a `terraform import` would not make it
+# ours. The dependency is documented in docs/infrastructure.md ("Security
+# monitoring"). The data source at the bottom asserts the detector still exists
+# without claiming ownership of it.
 #
 # STANDARDS SUBSCRIPTIONS ARE UNMANAGEABLE HERE, NOT MERELY UNADOPTED — AND THAT
 # IS A HARDER FACT THAN THE PARAGRAPH ABOVE IMPLIES.
@@ -88,7 +89,7 @@
 #      copying that shape yields an ARN that does not resolve. CIS 1.2.0 is the
 #      legacy outlier, not the template. Confirmed against `describe-standards`.
 #      Note also that Security Hub offers only `nist-800-171/v/2.0.0` — there is no
-#      Rev. 3 standard, so a programme migration to Rev. 3 has nothing to point at.
+#      Rev. 3 standard, so a program migration to Rev. 3 has nothing to point at.
 #   2. THE HUB'S SETTINGS, WHICH NOTHING HERE MANAGES. `describe-hub` reports
 #      `ControlFindingGenerator: SECURITY_CONTROL`, so a control belonging to
 #      several standards emits ONE consolidated finding; adding a standard mostly
@@ -110,7 +111,8 @@
 # reintroduce the resource hoping a later apply succeeds — the boundary is
 # organizational and will not move from here.
 #
-# See tools/nist-800-171-incident-response.md for what a human does when one of
+# See cloudpipe-nist-800-171:program/nist-800-171-incident-response.md (the private program
+# repo) for what a human does when one of
 # these emails arrives.
 
 # ---------------------------------------------------------------------------
@@ -376,7 +378,7 @@ resource "aws_cloudwatch_event_target" "guardduty_findings_sns" {
       "Observed: <time>"
       "Finding:  <id>"
       ""
-      "Respond per tools/nist-800-171-incident-response.md."
+      "Respond per cloudpipe-nist-800-171:program/nist-800-171-incident-response.md."
       "Capture volatile evidence FIRST (section 3.2): Argo workflows are GC'd 24h"
       "after completion and Kubernetes events expire after 1 hour. Per-attempt pod"
       "exit codes and node assignments exist nowhere else."
@@ -405,7 +407,7 @@ resource "aws_cloudwatch_event_target" "inspector_critical_findings_sns" {
       "Finding:  <id>"
       ""
       "This is a vulnerability finding, not an active incident. Triage per"
-      "tools/nist-800-171-incident-response.md section 6.2 if the affected image"
+      "cloudpipe-nist-800-171:program/nist-800-171-incident-response.md section 6.2 if the affected image"
       "digest is running, otherwise queue it in the POA&M."
     EOT
   }
@@ -435,8 +437,11 @@ resource "aws_cloudwatch_event_target" "inspector_critical_findings_sns" {
 #     A `check` is documentation with a reminder attached, not an enforcement
 #     point; the only enforcement here is the data source above it.
 #
-# Adopting the detector properly (`terraform import`, declare the feature set,
-# enable EKS_RUNTIME_MONITORING) is POA&M P3-1b and is deliberately not done here.
+# Both are EXISTENCE checks, and existence is not coverage. From at least
+# 2026-11-18 to 2026-12-17 the detector read ENABLED while runtime monitoring
+# covered 0 nodes, because the guardduty-data VPC endpoint was missing (now
+# declared in vpc.tf). Coverage comes only from `aws guardduty list-coverage`,
+# which no data source exposes; see docs/infrastructure.md for the check.
 data "aws_guardduty_detector" "inherited" {}
 
 # WARNING ONLY — this does not and cannot block an apply. The topic is applied

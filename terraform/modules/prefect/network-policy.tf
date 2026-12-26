@@ -51,7 +51,14 @@ resource "kubernetes_network_policy_v1" "intra_namespace" {
   depends_on = [data.kubernetes_namespace_v1.ready]
 }
 
-# DNS
+# DNS on UDP and TCP 53, to the cluster's resolvers only.
+#
+# Same rule as argo-workflows' allow-egress-dns, for the same reason. Pods
+# resolve through the kube-dns ClusterIP, and egress is judged before DNAT, so
+# the Service CIDR is the peer that matters; the VPC CIDR covers the CoreDNS
+# pod IPs and the VPC resolver. This used to admit 0.0.0.0/0, which let any pod
+# here, the worker included, query an outside resolver directly and so carry
+# data out over DNS (NIST 800-171 3.13.6, POA&M R-3.1.3d).
 resource "kubernetes_network_policy_v1" "egress_dns" {
   metadata {
     name      = "allow-egress-dns"
@@ -71,7 +78,12 @@ resource "kubernetes_network_policy_v1" "egress_dns" {
       }
       to {
         ip_block {
-          cidr = "0.0.0.0/0"
+          cidr = var.service_cidr
+        }
+      }
+      to {
+        ip_block {
+          cidr = var.vpc_cidr
         }
       }
     }
@@ -80,7 +92,39 @@ resource "kubernetes_network_policy_v1" "egress_dns" {
   depends_on = [data.kubernetes_namespace_v1.ready]
 }
 
-# HTTPS egress — Kubernetes API server, AWS APIs (S3, SQS, Secrets Manager), GitHub
+# HTTPS (443) to the cluster and to S3 in this region, and nowhere else. Every
+# pod in the namespace gets this; the flow runs that need the internet also get
+# allow-egress-internet-https below.
+#
+#   - Service CIDR: the kube-apiserver through `kubernetes.default` (the worker
+#     creating flow-run Jobs, and gpu_drought listing pods).
+#   - VPC CIDR: the API server's ENIs, and the internal ALB, which is where
+#     oauth2-proxy reaches its OIDC issuer (Dex, behind the same ALB).
+#   - The S3 gateway endpoint's managed prefix list, as in argo-workflows: S3
+#     traffic leaves for S3's public ranges, and the prefix list is exactly the
+#     ranges that route covers.
+#
+# Measured before this was narrowed (2026-12-25, CloudTrail for 12/24 and 90
+# days of management events): the prefect-worker role's S3 calls all went
+# through the gateway endpoint to `<bucket>.s3.<region>.amazonaws.com` (Pod
+# Identity injects AWS_REGION, so even a region-less boto3 client stays
+# regional). The only AWS calls it made through the NAT were Secrets Manager
+# reads (152, 2026-10-06 to 12-01). The code adds SSM, CloudTrail and the
+# Pricing API (see the exceptions below). In-cluster calls (prefect-server,
+# Kubecost on 9090, argo-server on 2746) go to the Service CIDR on
+# allow-intra-namespace, not here.
+#
+# Same KNOWN FAILURE MODE as argo-workflows: AWS occasionally adds ranges to the
+# S3 prefix list, and until the next apply a pod whose S3 name resolves into a
+# new range times out. Plan this module first if that happens.
+data "aws_ec2_managed_prefix_list" "s3" {
+  name = "com.amazonaws.${var.region}.s3"
+}
+
+locals {
+  s3_prefix_cidrs = sort([for e in data.aws_ec2_managed_prefix_list.s3.entries : e.cidr])
+}
+
 resource "kubernetes_network_policy_v1" "egress_https" {
   metadata {
     name      = "allow-egress-https"
@@ -88,6 +132,72 @@ resource "kubernetes_network_policy_v1" "egress_https" {
   }
   spec {
     pod_selector {}
+    policy_types = ["Egress"]
+    egress {
+      ports {
+        port     = "443"
+        protocol = "TCP"
+      }
+      to {
+        ip_block {
+          cidr = var.service_cidr
+        }
+      }
+      to {
+        ip_block {
+          cidr = var.vpc_cidr
+        }
+      }
+      dynamic "to" {
+        for_each = local.s3_prefix_cidrs
+        content {
+          ip_block {
+            cidr = to.value
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [data.kubernetes_namespace_v1.ready]
+}
+
+# Internet HTTPS for the only three deployments here that need it, selected by
+# the deployment-name label the Prefect worker puts on every flow-run pod. The
+# worker, the server, oauth2-proxy, first-level-queue-manager and
+# metrics-compactor are held to allow-egress-https above.
+#
+#   cloudpipe-queue-manager  Globus Auth and Transfer (the live session gate),
+#                            plus Secrets Manager and SSM, which have no
+#                            interface endpoint here (POA&M P4-3) and so are
+#                            reached through the NAT gateway.
+#   kubecost-cost-scraper    The Pricing API (ec2_pricing, served from
+#   kubecost-day1-refresh    us-east-1) for every scrape, and for the 02:00 run
+#                            CloudTrail LookupEvents to capture instance
+#                            launches. A blocked Pricing call is not an error:
+#                            ondemand_hourly_usd() catches it and the node's
+#                            counterfactual rate is silently NULL. So losing
+#                            this exception shows up only in the data.
+#
+# None of these destinations has a stable address, so the rule is 0.0.0.0/0 on
+# 443, bounded by the label. Anyone who can create a Prefect deployment can
+# name it to claim the label; deployers are operators today. If that changes,
+# select on something only the operator sets.
+resource "kubernetes_network_policy_v1" "egress_internet_https" {
+  for_each = {
+    "queue-manager" = { "prefect.io/deployment-name" = "cloudpipe-queue-manager" }
+    "cost-scraper"  = { "prefect.io/deployment-name" = "kubecost-cost-scraper" }
+    "day1-refresh"  = { "prefect.io/deployment-name" = "kubecost-day1-refresh" }
+  }
+
+  metadata {
+    name      = "allow-egress-internet-https-${each.key}"
+    namespace = var.namespace
+  }
+  spec {
+    pod_selector {
+      match_labels = each.value
+    }
     policy_types = ["Egress"]
     egress {
       ports {

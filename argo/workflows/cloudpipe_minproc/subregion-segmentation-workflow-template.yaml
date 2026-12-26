@@ -286,7 +286,7 @@ spec:
         emptyDir: {}
 
     container:
-      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/freesurfer@sha256:67da323487e00fd741d6233fd27134034194731770967a751aa99586cae270ef"
+      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/freesurfer@sha256:fcbf4b0d5232a4945395b47292b0861519d3a6675543014cd3f910752f111ed8"
       imagePullPolicy: IfNotPresent
 
       volumeMounts:

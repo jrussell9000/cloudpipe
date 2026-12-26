@@ -8,7 +8,7 @@
 # split the cohort's outputs by AFNI patch version (#338, #591).
 # preproc.py's other names for AFNI (3dvolreg motion, AFNI-equivalent aor/aqi/
 # gcor) describe upstream ABCD processing and numpy reimplementations, not binaries.
-FROM ghcr.io/prefix-dev/pixi:0.84.1 AS build
+FROM ghcr.io/prefix-dev/pixi:0.84.2 AS build
 
 # Same-release security upgrade (NIST SP 800-171 SI-2, finding N1). The pixi base is
 # Ubuntu 24.04 and this is the stage that ships, so that base layer goes out as-is and

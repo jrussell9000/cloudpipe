@@ -11,7 +11,7 @@
 # must not move it. The environment is the SAME locked one, though: the audit
 # reuses equivalence's measurement code (endpoints, registration, descriptive),
 # so it must run it on the same numpy/scipy/nibabel/pandas.
-FROM ghcr.io/prefix-dev/pixi:0.84.1 AS build
+FROM ghcr.io/prefix-dev/pixi:0.84.2 AS build
 
 # Same-release security upgrade (NIST SP 800-171 SI-2, finding N1); see
 # images/afni/Dockerfile for why `upgrade` and why before the pixi layers.
@@ -32,9 +32,10 @@ RUN echo "#!/bin/bash" > /entrypoint.sh && \
 
 # tier-1's common mask, fetched and checked against the SHA-256 that
 # equivalence.run_endpoints.verify_template_mask holds, as images/equivalence does.
+# Fetched by S3 version: see images/equivalence/Dockerfile for why.
 ENV TEMPLATE_MASK=/app/tpl-MNI152NLin2009cAsym_res-02_desc-brain_mask.nii.gz
 RUN pixi run python -c "import hashlib, urllib.request; \
-    url = 'https://templateflow.s3.amazonaws.com/tpl-MNI152NLin2009cAsym/tpl-MNI152NLin2009cAsym_res-02_desc-brain_mask.nii.gz'; \
+    url = 'https://templateflow.s3.amazonaws.com/tpl-MNI152NLin2009cAsym/tpl-MNI152NLin2009cAsym_res-02_desc-brain_mask.nii.gz?versionId=Lh6YaFu_aEmX8DArVqamB8AH5mHDXTx0'; \
     data = urllib.request.urlopen(url, timeout=120).read(); \
     assert hashlib.sha256(data).hexdigest() == '7a71e9ce99d2af7b68bb5c163908c8e25f4c7a198806fb0893a5c1759b480ecd', 'mask digest'; \
     open('/app/tpl-MNI152NLin2009cAsym_res-02_desc-brain_mask.nii.gz', 'wb').write(data)"

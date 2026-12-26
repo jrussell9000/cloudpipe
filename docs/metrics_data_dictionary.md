@@ -609,7 +609,19 @@ S3 key: `metrics/costs/dt={date}/{date}_{workflow_name}_cost_allocation.json`
 | `scrape_age_days` | int | **Schema 1.2+.** Days between `date` (the report date) and when this record was actually written, i.e. `completed_at`'s date minus `date`. The nightly scraper writes `1` (day+1, Kubecost's least-reconciled point — see `kubecost_drift_probe.py`), and the settled re-scrape overwrites the same key with `3` once that date's reconciliation has converged. `3` is therefore the normal steady-state value and `1` means either a date less than 3 days old or one whose re-scrape never landed; a still-higher value is a manual backfill. This is the field to filter/sort on when comparing two records for the same `(date, workflow_name)` — the one with the larger `scrape_age_days` is the more-reconciled read. Defaults to `1` on schema ≤1.1 records read back today (they predate the field, and were in practice all day+1 scrapes) |
 | `source` | str | **Schema 1.3+.** Where this row's dollars come from: `"kubecost"` (scraped from the Allocation API, the normal path) or `"reconstructed"` (rebuilt by `scripts/reconstruct_costs.py` from archived argo-nodes pod durations, priced at per-instance-type rates measured on days Kubecost captured cleanly). NULL on pre-1.3 records, which are all scraped — read it as `COALESCE(source, 'kubecost')`. **A reconstructed row is a model, not an invoice**: any query that sums dollars as billed truth must say which sources it includes |
 | `scraped_total_cost_usd` | float? | **Schema 1.3+.** On a `reconstructed` row, the Kubecost `total_cost_usd` it replaced, kept so the original stays readable without a second row at the same key. NULL when nothing was replaced, and on every `kubecost` row |
-| `schema_version` | str | `"1.3"` (`"1.0"`–`"1.2"` on older records) |
+| `idle_cost_usd` | float? | **Schema 1.4+, `cur` rows only.** The workflow's share of the capacity nobody requested on the instances its pods ran on, summed from its `pod_costs` rows. `total_cost_usd + idle_cost_usd` is the workflow's share of the bill. NULL on `kubecost` and `reconstructed` rows |
+| `bill_complete` | bool? | **Schema 1.4+, `cur` rows only.** False when some pod of the workflow could not be priced (no instance, or an instance whose bill had not landed by the end of the retry window). NULL on other sources |
+| `split_weights_version` | str? | **Schema 1.4+, `cur` rows only.** The `src/metrics/split_weights.py` `VERSION` the instance cost was split into CPU/memory/GPU with |
+| `schema_version` | str | `"1.4"` on `cur` rows. Kubecost and reconstructed rows are `"1.3"` (`COST_ALLOCATION_KUBECOST_VERSION`), and `"1.0"`–`"1.2"` on older records |
+
+**Billed (`source = "cur"`) rows are not in this table yet.** The billed-cost engine
+(`src/metrics/billed_cost.py`) writes them to their own prefixes and tables, so that nothing
+sums them with Kubecost rows by accident: `costs_cur` / `pod_costs_cur` for the forward
+shadow run (`metrics/costs-cur/`, `metrics/pod-costs-cur/`), and `costs_cur_replay` /
+`pod_costs_cur_replay` for the replay of past dates (`metrics/costs-cur-replay/`,
+`metrics/pod-costs-cur-replay/`). They have the same columns as `costs` / `pod_costs`. On a
+`cur` row the cost columns are NULL only when none of the workflow's pods could be priced, and
+`total_adjustment_usd` is NULL.
 
 **Grain is one row per workflow per scrape date, not one row per workflow.** A workflow that
 spans the UTC-midnight boundary is scraped on two consecutive days and gets two rows (this is
@@ -689,7 +701,23 @@ auto-detects it, so only `compactor.read_raw_records` needed to learn about the 
 | `node_ondemand_usd_per_hour` | float | **Schema 1.1+.** AWS **list** price for `node_instance_type` in-region, from the Pricing API at scrape time (`src/metrics/ec2_pricing.py`). Does not drift, and is *not* reduced by any savings plan or RI the account holds. **NULL, not 0**, when the Pricing API returned no rate for the type |
 | `node_instance_id` | str | **Schema 1.2+.** The EC2 instance the pod was matched to, by time, among the instances that held its hostname (`kubecost_scraper.resolve_node`). `""` when it could not be proven. `node` is a hostname, and hostnames are reused private IPs, so `node` alone does not name an instance. See *Which rows' node columns to trust* below |
 | `scrape_age_days` | int | Same meaning as on `CostAllocation` |
-| `schema_version` | str | `"1.2"`. `"1.1"` on rows predating `node_instance_id`, and `"1.0"` on rows predating the three `node_capacity_type`/rate columns |
+| `source` | str? | **Schema 1.3+.** `"kubecost"` or `"cur"` (billed, see below). NULL on older rows, which are all Kubecost: read it as `COALESCE(source, 'kubecost')`. Every column below is NULL on Kubecost rows |
+| `idle_cost_usd` | float? | **Schema 1.3+.** The pod's share, by request share, of the capacity nobody requested on its instance that day. For every instance-day, Σ(`total_cost_usd` + `idle_cost_usd`) is its bill |
+| `attribution` | str? | **Schema 1.3+.** How the pod was placed on an instance: `ip_overlap` (most overlap among the instances that held its host IP), `instance_name` (the node is named for its instance), `evicted_unbilled` (a spot instance evicted in its first hour, which AWS does not bill; the pod costs 0). Otherwise why it could not be placed: `no_host_node`, `unparsed_host_node`, `no_launch_record`, `no_overlap`, `ambiguous` |
+| `request_source` | str? | **Schema 1.3+.** Where the request-seconds came from: `resources_duration` (Argo's), `imputed` (a pod killed before its containers terminated, given its template's median rate that day), or `none` |
+| `bill_complete` | bool? | **Schema 1.3+.** False when the pod's cost columns are NULL: no instance, or an instance-day whose CUR lines were missing a whole clock hour the instance ran |
+| `split_weights_version` | str? | **Schema 1.3+.** As on `CostAllocation` |
+| `label_source` | str? | **Schema 1.3+.** Where `step`, `phase` and `session` came from: `snapshot` (the argo-nodes snapshot's resolved template labels), `borrowed` (copied from the stored Kubecost row for the same pod, replay only), or `missing` |
+| `main_cpu_core_seconds`, `main_cpu_efficiency`, `main_mem_mean_gb`, `main_mem_peak_gb`, `main_mem_peak_ratio` | float? | **Schema 1.3+.** The main container's own usage, measured in the pod by `cloudpipe-usage.sh`. NULL until a step runs under the wrapper. These, not Kubecost's `cpu_efficiency`/`ram_efficiency`, are the right-sizing signal on billed rows; the two measures never share a column |
+| `schema_version` | str | `"1.3"` on `cur` rows. Kubecost rows are `"1.2"` (`POD_COST_KUBECOST_VERSION`); `"1.1"` on rows predating `node_instance_id`, and `"1.0"` on rows predating the three `node_capacity_type`/rate columns |
+
+**On billed (`cur`) rows**, which live in `pod_costs_cur` / `pod_costs_cur_replay` for now (see
+`CostAllocation` above), the cost columns are billed dollars, not a model. They are NULL, never
+0, when the pod could not be priced. `cpu_core_hours`, `ram_gb_hours` and `gpu_hours` are the
+request-hours the cost was charged by, on this date only. `gpu_hours` counts time-slice hours.
+`pv_cost_usd`, `network_cost_usd`, `total_adjustment_usd`, `cpu_efficiency` and
+`ram_efficiency` are NULL. `node_effective_usd_per_hour` and `node_ondemand_usd_per_hour` come
+from the instance's own CUR lines. See `PodCost.__doc__` for the full rules.
 
 ### Which rows' node columns to trust
 

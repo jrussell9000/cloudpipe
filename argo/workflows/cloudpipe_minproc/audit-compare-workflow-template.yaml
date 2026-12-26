@@ -5,8 +5,8 @@ metadata:
   namespace: argo-workflows
 
 ###########################################################################
-# The reprocess audit's comparison, in-cluster (openspec/changes/add-reprocess-audit,
-# task 3.6). Each shard runs `python -m audit.compare` over every shards-th subject
+# The reprocess audit's comparison, in-cluster
+# (openspec/changes/archive/2026-12-21-add-reprocess-audit, task 3.6). Each shard runs `python -m audit.compare` over every shards-th subject
 # of the sample and writes one rows object per subject:
 #
 #   s3://{out-bucket}/audit/compare/{label}/{subject}.jsonl
@@ -105,7 +105,7 @@ spec:
     container:
       # Re-pinned to the digest of every audit build by build-images.yaml. First
       # pinned by hand to the first build (sha-8a81fb99, #1088).
-      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/audit@sha256:1e7d218f9a6f3c430b57ee250ea51cf0bfcdd8aa278739ac39835ad51d8599d8"
+      image: "{{workflow.parameters.ecr-registry}}/cloudpipe/audit@sha256:fba5d472eeb4404f151f3c68eac716a3607443fec91a1204a02526301fc2f529"
       imagePullPolicy: IfNotPresent
       command: [/entrypoint.sh, python, -u, -m, audit.compare]
       args:

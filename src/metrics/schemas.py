@@ -1116,13 +1116,26 @@ class RegistrationQC:
 
 
 # ---------------------------------------------------------------------------
-# Kubecost cost allocation
+# Cost allocation: Kubecost-era and billed (CUR) rows
 # ---------------------------------------------------------------------------
+
+# The versions the Kubecost-era producers (kubecost_scraper, reconstruct_costs) keep
+# stamping. Billed rows are CostAllocation 1.4 and PodCost 1.3 (openspec
+# replace-kubecost-with-billed-cost, D10). Kubecost rows do not move with them: their
+# content is unchanged, the new columns are NULL on them, and keeping their version
+# means no Kubecost write waits on a Glue projection enum being applied first.
+# Retired with the Kubecost scraper (task 8.6).
+COST_ALLOCATION_KUBECOST_VERSION = "1.3"
+POD_COST_KUBECOST_VERSION = "1.2"
 
 
 @dataclass
 class CostAllocation:
-    """Per-workflow cost from Kubecost, written by the nightly scraper.
+    """Per-workflow cost, one row per (report date, workflow).
+
+    Two producers write it, told apart by `source`. Kubecost-era rows ("kubecost",
+    "reconstructed", schema up to 1.3) are described first; billed rows ("cur",
+    schema 1.4) at the end.
 
     Keyed by (scrape date, workflow name) so records join to WorkflowRun on
     workflow_name while preserving one record per scrape day.
@@ -1150,19 +1163,32 @@ class CostAllocation:
     reading 1 is a date whose re-scrape never landed. Day-granular: two reads of
     one report-date on the same day both stamp the same value even when their
     totals differ.
+
+    BILLED ROWS (source = "cur", schema 1.4; src/metrics/billed_cost.py)
+        A workflow's row is the sum of its pod_costs rows for the date, which are
+        priced from the CUR, not from a cost model (see PodCost). The cost
+        columns are what the workflow's pods requested of each instance-day's
+        bill; idle_cost_usd is their share of what nobody requested, so
+        total + idle is the workflow's share of the bill. The cost columns are
+        NULL only when none of the workflow's pods could be priced (no instance,
+        or an instance whose bill had not landed). bill_complete is false when
+        any pod could not be, which is only ever written at the retry window's
+        maximum age. total_adjustment_usd is NULL: there is no reconciliation to
+        report. scrape_age_days is the age of the read that wrote the row.
     """
 
-    date: str  # YYYY-MM-DD (scrape date, i.e. day after workflow ran)
+    date: str  # YYYY-MM-DD, the report date the cost was incurred on
     workflow_name: str  # Argo workflow name — join key to WorkflowRun
-    subject: str  # extracted from pod label subjectid
+    subject: str  # the workflow's subjectid label
 
-    total_cost_usd: float = 0.0
-    cpu_cost_usd: float = 0.0
-    memory_cost_usd: float = 0.0
-    gpu_cost_usd: float = 0.0
+    # NULL only on a billed row none of whose pods could be priced.
+    total_cost_usd: float | None = 0.0
+    cpu_cost_usd: float | None = 0.0
+    memory_cost_usd: float | None = 0.0
+    gpu_cost_usd: float | None = 0.0
 
-    # schema 1.2+
-    total_adjustment_usd: float = 0.0
+    # schema 1.2+; NULL on billed rows
+    total_adjustment_usd: float | None = 0.0
     scrape_age_days: int = 1
 
     # Schema 1.3+. Where this row's dollars come from.
@@ -1171,10 +1197,12 @@ class CostAllocation:
     #                   per-instance-type rates measured on days Kubecost captured
     #                   cleanly — used where Kubecost lost or under-captured a day
     #                   (see scripts/reconstruct_costs.py)
+    #   "cur"           billed: priced from the CUR (schema 1.4)
     # NULL on pre-1.3 records, which are all scraped; read it as
     # COALESCE(source, 'kubecost'). ANY query that sums dollars as billed truth
     # should say which sources it includes — a reconstructed row is a model, not
-    # an invoice.
+    # an invoice, and Kubecost and billed rows are two different series (they
+    # differ by idle, at least) that must not be summed unannounced.
     source: str = "kubecost"
     # The scraped figure this row replaced, when source="reconstructed" and a
     # Kubecost row existed. Keeps the original readable without a second row at
@@ -1182,8 +1210,16 @@ class CostAllocation:
     # version-history lookup. NULL when nothing was replaced.
     scraped_total_cost_usd: float | None = None
 
+    # Schema 1.4+, billed rows only; NULL on every Kubecost-era row.
+    # The workflow's share of its instances' unrequested capacity.
+    idle_cost_usd: float | None = None
+    # False when any of the workflow's pods could not be priced.
+    bill_complete: bool | None = None
+    # split_weights.VERSION: which (a, b, g) table divided the bill into components.
+    split_weights_version: str | None = None
+
     pipeline: str = "cloudpipe_minproc"
-    schema_version: str = "1.3"
+    schema_version: str = "1.4"
     completed_at: str = field(default_factory=_now_utc)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1204,7 +1240,11 @@ class CostAllocation:
 
 @dataclass
 class PodCost:
-    """Per-pod cost from Kubecost, written by the same nightly scraper.
+    """Per-pod cost, one row per (report date, workflow, pod).
+
+    Two producers write it, told apart by `source`: the Kubecost scraper
+    ("kubecost", schema up to 1.2), described first, and the billed-cost engine
+    ("cur", schema 1.3), described under BILLED ROWS at the end.
 
     A finer grain of the same Kubecost window that produces CostAllocation:
     `costs` answers "what did this workflow cost", `pod_costs` answers "which
@@ -1259,11 +1299,47 @@ class PodCost:
         so multiplying them would inflate the answer. The rates are stored
         rather than a precomputed dollar figure so the formula stays visible
         and revisable without a backfill — see CloudpipeMetrics.spot_savings().
+
+    BILLED ROWS (source = "cur", schema 1.3; src/metrics/billed_cost.py)
+        Each pod is attributed to the one EC2 instance whose lifetime overlaps
+        its run the most, among those that held its host IP (`attribution`
+        says how, or why not). Each instance-day's CUR cost is split into CPU,
+        memory and GPU portions by a versioned per-family weighting
+        (`split_weights_version`), and each portion is charged by the pod's
+        request-seconds that day against the instance's capacity-seconds.
+        So, unlike the Kubecost rows above:
+
+        - The cost columns are billed dollars, not a model. They are NULL (never
+          0) when the pod has no instance or its instance's bill has not
+          landed; `bill_complete` is false then. A pod on a spot instance AWS
+          evicted inside its first hour, which AWS does not bill, costs 0 with
+          attribution "evicted_unbilled".
+        - idle_cost_usd is the pod's share of the capacity nobody requested on
+          its instance that day, by request share. For every instance-day,
+          Σ(total_cost_usd + idle_cost_usd) is its bill.
+        - cpu_core_hours, ram_gb_hours (GiB-hours) and gpu_hours are the
+          request-hours the cost was charged by, on this date only.
+          gpu_hours is time-slice hours: a pod holding `nvidia.com/gpu: 1` on a
+          3-slice node accrues one hour per hour, a third of the card.
+        - request_source is "resources_duration" (Argo's), "imputed" (a pod
+          killed before its containers terminated, given its template's median
+          rate that day), or "none".
+        - pv_cost_usd, network_cost_usd, total_adjustment_usd, cpu_efficiency
+          and ram_efficiency are NULL: EBS and transfer stay in the account
+          bill, and Kubecost's efficiency is a different measure from the main
+          container's, which goes in the main_* columns. The two never share a
+          column.
+        - step, phase and session come from the argo-nodes snapshot's resolved
+          template labels; label_source says so ("snapshot"), or "borrowed"
+          (copied from the stored Kubecost row, replay only), or "missing".
+        - node_effective_usd_per_hour and node_ondemand_usd_per_hour come from
+          the instance's own CUR lines: billed and public on-demand cost over
+          billed hours.
     """
 
     date: str  # YYYY-MM-DD (report date, matching CostAllocation.date)
     workflow_name: str  # Argo workflow name — join key to WorkflowRun / costs
-    pod: str  # Kubecost allocation key (Argo pod name)
+    pod: str  # Argo pod name (Kubecost's allocation key; the snapshot rebuilds it)
 
     # Component dimensions, from per-template pod labels. "" when the pod
     # carries no such label (e.g. the Argo controller's own helper pods).
@@ -1274,24 +1350,25 @@ class PodCost:
 
     # Cost breakdown. pv/network are included because the master workflow's
     # per-subject volumeClaimTemplate makes pv cost a real, unevenly
-    # distributed component rather than noise.
-    total_cost_usd: float = 0.0
-    cpu_cost_usd: float = 0.0
-    memory_cost_usd: float = 0.0
-    gpu_cost_usd: float = 0.0
-    pv_cost_usd: float = 0.0
-    network_cost_usd: float = 0.0
-    total_adjustment_usd: float = 0.0
+    # distributed component rather than noise. NULL on billed rows where
+    # unpriced, and pv/network/adjustment always NULL on billed rows.
+    total_cost_usd: float | None = 0.0
+    cpu_cost_usd: float | None = 0.0
+    memory_cost_usd: float | None = 0.0
+    gpu_cost_usd: float | None = 0.0
+    pv_cost_usd: float | None = 0.0
+    network_cost_usd: float | None = 0.0
+    total_adjustment_usd: float | None = 0.0
 
     # Resource consumption and request efficiency. Efficiency is Kubecost's
     # usage/request ratio in [0, 1]; low values on an expensive step are the
-    # right-sizing signal.
+    # right-sizing signal. NULL on billed rows (see main_*).
     runtime_minutes: float = 0.0
     cpu_core_hours: float = 0.0
     ram_gb_hours: float = 0.0
     gpu_hours: float = 0.0
-    cpu_efficiency: float = 0.0
-    ram_efficiency: float = 0.0
+    cpu_efficiency: float | None = 0.0
+    ram_efficiency: float | None = 0.0
 
     # Node the pod landed on — instance type drives the rate, so a step whose
     # cost varies without its resource-hours varying is a placement effect.
@@ -1331,8 +1408,34 @@ class PodCost:
     node_instance_id: str = ""
 
     scrape_age_days: int = 1
+
+    # Schema 1.3+. "kubecost" or "cur"; NULL on Kubecost rows written before
+    # 1.3's release, so read it as COALESCE(source, 'kubecost'). The two are
+    # different series (billed rows put idle in its own column); say which a
+    # query sums.
+    source: str = "kubecost"
+
+    # Schema 1.3+, billed rows only; NULL on every Kubecost row.
+    idle_cost_usd: float | None = None
+    # How the pod was matched to an instance, or why it was not
+    # (billed_cost.ATTRIBUTED and the reasons beside it).
+    attribution: str | None = None
+    request_source: str | None = None  # "resources_duration" | "imputed" | "none"
+    bill_complete: bool | None = None
+    split_weights_version: str | None = None
+    label_source: str | None = None  # "snapshot" | "borrowed" | "missing"
+    # The main container's own usage, from the in-pod wrapper (design D8, task
+    # 7.5): CPU core-seconds used and that over its CPU request, mean and peak
+    # memory in GiB, and peak over its memory request. NULL, never 0, when the
+    # pod did not reach the wrapper's exit (a spot eviction) or is not wrapped.
+    main_cpu_core_seconds: float | None = None
+    main_cpu_efficiency: float | None = None
+    main_mem_mean_gb: float | None = None
+    main_mem_peak_gb: float | None = None
+    main_mem_peak_ratio: float | None = None
+
     pipeline: str = "cloudpipe_minproc"
-    schema_version: str = "1.2"
+    schema_version: str = "1.3"
     completed_at: str = field(default_factory=_now_utc)
 
     def to_dict(self) -> dict[str, Any]:

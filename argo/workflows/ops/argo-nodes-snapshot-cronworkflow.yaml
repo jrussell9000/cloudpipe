@@ -35,6 +35,15 @@
 # template, phase, exit code, message, timing, host node. Those are kept in
 # full; the DAG/Steps scaffolding nodes are not.
 #
+# Since openspec replace-kubecost-with-billed-cost (group 3) each pod row also
+# carries what the billed-cost engine needs once nothing reads pod labels live:
+# the pod name (Argo's v2 rule, the key Kubecost's pod_costs rows use), the
+# template reference and scope, `inputs` and `outputs` parameters (values
+# capped at 1 KiB), and the `cloudpipe.io/step`, `cloudpipe.io/phase` and
+# `session` labels resolved from the template, with a `label_status` saying
+# whether they resolved. Measured on the live workflows 2026-12-24: a median
+# 517 bytes more per pod before gzip (p95 582), ~15 MB a 30k-pod day.
+#
 # WHERE IT WRITES. `s3://{metrics-bucket}/snapshots/argo-nodes/` — deliberately
 # OUTSIDE `metrics/`, because `scripts/prep_test_batch.py` flushes every
 # `metrics/` prefix before each test batch and `--flush-qc` additionally wipes
@@ -119,7 +128,7 @@ spec:
           karpenter.sh/nodepool: cpu-light-nodepool
 
         script:
-          image: "{{workflow.parameters.ecr-registry}}/cloudpipe/python@sha256:302613557e5fbad1e0d4ec0ede67503f2cb5012e2be000ee92fb28ba70b52739"
+          image: "{{workflow.parameters.ecr-registry}}/cloudpipe/python@sha256:9ab89e9d1345adb260712276527b436fcfa0957948360ca708df0fbcd0182fd3"
           imagePullPolicy: IfNotPresent
           command: [python]
 
@@ -149,6 +158,7 @@ spec:
             import io
             import json
             import os
+            import re
             import ssl
             import time
             import urllib.parse
@@ -231,7 +241,171 @@ spec:
                 return {}, "none"
 
 
-            def pod_nodes(nodes):
+            # Argo substitutes its own expressions anywhere in this template,
+            # this script included, so the delimiters are never written out as
+            # a literal pair of braces here, in code or in comments.
+            EXPR_OPEN = "{" * 2
+            EXPR_CLOSE = "}" * 2
+            EXPR = re.compile(re.escape(EXPR_OPEN) + r"\s*(.+?)\s*" + re.escape(EXPR_CLOSE))
+
+            # The pod labels the billed-cost engine slices by (openspec
+            # replace-kubecost-with-billed-cost, D7). Nothing reads pod labels
+            # live once Kubecost is gone, so the snapshot resolves them here.
+            LABELS = {
+                "step": "cloudpipe.io/step",
+                "phase": "cloudpipe.io/phase",
+                "session": "session",
+            }
+            # Inputs are kept so the engine can re-resolve a label, but a long
+            # argument string must not bloat a 30k-pod snapshot. Measured
+            # 2026-12-23: max 527 bytes per pod, all values, no secrets.
+            MAX_PARAM_CHARS = 1024
+
+            # Argo's pod-name rule (workflow/util/pod_name.go, POD_NAMES=v2).
+            POD_NAME_MAX = 253
+            POD_HASH_LEN = 10
+
+
+            def fnv32a(text):
+                h = 0x811C9DC5
+                for b in text.encode():
+                    h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+                return h
+
+
+            def pod_name(workflow, node, template):
+                """The pod's name, as Argo's GeneratePodName (v2) builds it.
+
+                Kubecost keyed every row by pod name, and the stored pod_costs
+                rows are what the replay borrows labels from, so the snapshot
+                carries the same key. A root pod (node name == workflow name) is
+                named after the workflow.
+                """
+                node_name = node.get("name") or node.get("id") or ""
+                if workflow and node_name == workflow:
+                    return workflow
+                prefix = workflow + "-" + template if template else workflow
+                limit = POD_NAME_MAX - POD_HASH_LEN - 1
+                if len(prefix) > limit:
+                    prefix = prefix[:limit]
+                node_id = node.get("id") or ""
+                if node_id.startswith(workflow + "-"):
+                    suffix = node_id[len(workflow) + 1 :]
+                    excess = len(prefix) + 1 + len(suffix) - POD_NAME_MAX
+                    if excess > 0:
+                        prefix = prefix[: len(prefix) - excess]
+                    return prefix + "-" + suffix
+                return prefix + "-" + str(fnv32a(node_name))
+
+
+            def params(items):
+                """name -> value for an Argo parameter list, values capped."""
+                out = {}
+                for p in items or []:
+                    if "value" not in p:
+                        continue
+                    v = p["value"]
+                    if isinstance(v, str) and len(v) > MAX_PARAM_CHARS:
+                        v = v[:MAX_PARAM_CHARS]
+                    out[p.get("name")] = v
+                return out
+
+
+            def workflow_params(wf):
+                """workflow.parameters as the controller saw them.
+
+                A workflow submitted from a WorkflowTemplate stores the
+                template's defaults in status.storedWorkflowTemplateSpec; the
+                values given at submit time, in spec.arguments, override them.
+                """
+                status = wf.get("status") or {}
+                stored = (status.get("storedWorkflowTemplateSpec") or {}).get("arguments") or {}
+                out = params(stored.get("parameters"))
+                out.update(params(((wf.get("spec") or {}).get("arguments") or {}).get("parameters")))
+                return out
+
+
+            def find_template(wf, node):
+                """The template a Pod node ran, or None.
+
+                Cross-template calls (templateRef) and templates local to a
+                referenced WorkflowTemplate (templateScope namespaced/...) are in
+                status.storedTemplates, keyed "{scope}/{owner}/{template}".
+                Templates local to the workflow are in spec.templates, or in
+                status.storedWorkflowTemplateSpec when it was submitted from a
+                WorkflowTemplate. Verified on a live LIST 2026-12-23 (design D7).
+                """
+                status = wf.get("status") or {}
+                stored = status.get("storedTemplates") or {}
+                ref = node.get("templateRef")
+                if ref:
+                    scope = "cluster" if ref.get("clusterScope") else "namespaced"
+                    return stored.get(
+                        scope + "/" + str(ref.get("name")) + "/" + str(ref.get("template"))
+                    )
+                name = node.get("templateName")
+                if not name:
+                    return None
+                kind, _, owner = (node.get("templateScope") or "").partition("/")
+                if kind in ("namespaced", "cluster") and owner:
+                    found = stored.get(kind + "/" + owner + "/" + name)
+                    if found:
+                        return found
+                local = ((wf.get("spec") or {}).get("templates") or []) + (
+                    (status.get("storedWorkflowTemplateSpec") or {}).get("templates") or []
+                )
+                for t in local:
+                    if t.get("name") == name:
+                        return t
+                return None
+
+
+            def resolve(value, inputs, wf_params, workflow):
+                """Substitute Argo expressions in a label value; None if any is unknown."""
+                missing = []
+
+                def sub(m):
+                    key = m.group(1)
+                    if key.startswith("inputs.parameters.") and key[18:] in inputs:
+                        return str(inputs[key[18:]])
+                    if key.startswith("workflow.parameters.") and key[20:] in wf_params:
+                        return str(wf_params[key[20:]])
+                    if key == "workflow.name":
+                        return workflow
+                    missing.append(key)
+                    return ""
+
+                out = EXPR.sub(sub, str(value))
+                return None if missing else out
+
+
+            def pod_labels(wf, node, inputs, wf_params):
+                """({step, phase, session}, status) for one Pod node.
+
+                status is "resolved", "no_template" (the template could not be
+                found, so every label is None) or "unresolved" (a label used an
+                expression this could not fill; that label is None, the others
+                stand). A label the template does not set is None either way.
+                pod_nodes writes "error" if this raised.
+                """
+                template = find_template(wf, node)
+                if template is None:
+                    return {k: None for k in LABELS}, "no_template"
+                raw = (template.get("metadata") or {}).get("labels") or {}
+                workflow = (wf.get("metadata") or {}).get("name") or ""
+                out = {}
+                status = "resolved"
+                for key, label in LABELS.items():
+                    if label not in raw:
+                        out[key] = None
+                        continue
+                    out[key] = resolve(raw[label], inputs, wf_params, workflow)
+                    if out[key] is None:
+                        status = "unresolved"
+                return out, status
+
+
+            def pod_nodes(nodes, wf=None):
                 """Per-attempt pod rows from a node map.
 
                 Only `type == Pod` nodes are kept — DAG and StepGroup nodes carry
@@ -239,18 +413,49 @@ spec:
                 `templateName // templateRef.template`: most steps here are
                 invoked ACROSS WorkflowTemplates, and in the 2026-08-01 batch
                 filtering on `templateName` alone silently dropped 25 of 31 pods.
+
+                `wf` is the whole Workflow object, for the pod name and labels.
                 """
+                wf = wf or {}
+                workflow = (wf.get("metadata") or {}).get("name") or ""
+                wf_params = workflow_params(wf)
                 rows = []
                 for node in nodes.values():
                     if node.get("type") != "Pod":
                         continue
                     ref = node.get("templateRef") or {}
                     outputs = node.get("outputs") or {}
+                    template = node.get("templateName") or ref.get("template")
+                    # The labels and pod name are additions to a snapshot that
+                    # is the only record of this data and expires with the
+                    # workflow's TTL. An unexpected shape in one workflow must
+                    # cost that row its labels, never the snapshot its run.
+                    try:
+                        inputs = params((node.get("inputs") or {}).get("parameters"))
+                        labels, label_status = pod_labels(wf, node, inputs, wf_params)
+                    except Exception:
+                        inputs, labels, label_status = {}, {k: None for k in LABELS}, "error"
+                    try:
+                        name = pod_name(workflow, node, template)
+                    except Exception:
+                        name = None
                     rows.append(
                         {
                             "node_id": node.get("id"),
+                            "node_name": node.get("name"),
+                            "pod_name": name,
                             "display_name": node.get("displayName"),
-                            "template": node.get("templateName") or ref.get("template"),
+                            "template": template,
+                            "template_ref": (
+                                {
+                                    "name": ref.get("name"),
+                                    "template": ref.get("template"),
+                                    "cluster_scope": bool(ref.get("clusterScope")),
+                                }
+                                if ref
+                                else None
+                            ),
+                            "template_scope": node.get("templateScope"),
                             "phase": node.get("phase"),
                             "message": node.get("message"),
                             "exit_code": outputs.get("exitCode"),
@@ -258,6 +463,10 @@ spec:
                             "finished_at": node.get("finishedAt"),
                             "host_node": node.get("hostNodeName"),
                             "resources_duration": node.get("resourcesDuration"),
+                            "inputs": inputs,
+                            "outputs": params(outputs.get("parameters")),
+                            "labels": labels,
+                            "label_status": label_status,
                         }
                     )
                 return rows
@@ -287,7 +496,7 @@ spec:
                                 + source + "; written with no pod rows",
                                 flush=True,
                             )
-                        rows = pod_nodes(nodes)
+                        rows = pod_nodes(nodes, wf)
                         phase = status.get("phase")
                         phases[phase] = phases.get(phase, 0) + 1
                         n_wf += 1

@@ -231,6 +231,12 @@ grafana:
     # until SSO is verified end-to-end; flip disable_login_form to true after.
     auth:
       disable_login_form: false
+      # Sessions end 24 hours after sign-in at most (NIST 800-171 3.1.11; SSP
+      # §6.1.1), however active. Grafana's default is 30 days, and without
+      # OAuth refresh tokens (not used here) an SSO session lasts that long even
+      # if the identity provider revokes the user. The 7-day inactivity default
+      # is left alone: the 24-hour cap is reached first.
+      login_maximum_lifetime_duration: 24h
     # SSO. Everything that differs by deployment or by identity mode comes from
     # local.argocd_app_overrides (terraform/modules/stack/argocd.tf), not from
     # here: client_id, auth_url, token_url and api_url (the Cognito pool, or
