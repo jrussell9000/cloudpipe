@@ -253,3 +253,76 @@ resource "aws_vpc_endpoint" "ecr_dkr" {
     Name = "${var.name}-ecr-dkr"
   }
 }
+
+################################################################################
+# GuardDuty Runtime Monitoring endpoint
+################################################################################
+# Unlike the ECR endpoints, this one is not an optimisation. The GuardDuty agent
+# (the auto-managed `aws-guardduty-agent` EKS add-on) sends its telemetry to
+# guardduty-data.<region>.amazonaws.com, and that name resolves ONLY through the
+# private DNS of this endpoint. Without it every agent pod crash-loops, the
+# add-on goes DEGRADED, and runtime coverage drops to 0 nodes while the detector
+# and every feature flag still read ENABLED (POA&M P3-1, P3-1c).
+#
+# Automated agent configuration is supposed to create this endpoint itself, and
+# for this VPC it stopped doing so (the GuardDuty-created endpoint vanished
+# before 2026-09-17 and was never recreated; why was not determined, and the
+# question was closed unanswered on 2026-12-17). AWS documents the IaC-owned
+# alternative used here: when a guardduty-data endpoint already exists in the
+# VPC, automated agent configuration reuses it instead of creating its own
+# (GuardDuty UG, "Using IaC with GuardDuty automated security agents").
+#
+# Do not tag this GuardDutyManaged=true. That tag marks an endpoint as
+# GuardDuty's to delete when Runtime Monitoring is turned off.
+#
+# The policy is AWS's recommended one for a manually created endpoint: allow
+# everything, deny any principal outside this account. The agent authenticates
+# as the node role, which is in this account; with this policy in place,
+# coverage went HEALTHY on 3/3 nodes within half an hour of the first apply
+# (2026-12-17). If coverage is ever UNHEALTHY with this endpoint present, check
+# this policy against `guardduty:SendSecurityTelemetry` first.
+#
+# The endpoint ENIs sit in the private subnets only. Private DNS resolves
+# VPC-wide, and the ingress subnets' ACL admits all of var.vpc_cidr, so the
+# ingress nodes' agents reach it too.
+#
+# Verify with coverage, not add-on status:
+#   aws guardduty list-coverage --detector-id <id> \
+#     --filter-criteria '{"FilterCriterion":[{"CriterionKey":"EKS_CLUSTER_NAME","FilterCondition":{"Equals":["<cluster>"]}}]}'
+# should report the cluster HEALTHY with every compatible node covered.
+
+resource "aws_vpc_endpoint" "guardduty_data" {
+  vpc_id              = module.vpc.vpc_id
+  service_name        = "com.amazonaws.${var.region}.guardduty-data"
+  vpc_endpoint_type   = "Interface"
+  subnet_ids          = module.vpc.private_subnets
+  security_group_ids  = [aws_security_group.vpc_endpoints.id]
+  private_dns_enabled = true
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect    = "Allow"
+        Principal = "*"
+        Action    = "*"
+        Resource  = "*"
+      },
+      {
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "*"
+        Resource  = "*"
+        Condition = {
+          StringNotEquals = {
+            "aws:PrincipalAccount" = data.aws_caller_identity.current.account_id
+          }
+        }
+      },
+    ]
+  })
+
+  tags = {
+    Name = "${var.name}-guardduty-data"
+  }
+}

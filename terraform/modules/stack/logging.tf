@@ -481,6 +481,29 @@ resource "aws_s3_bucket_logging" "data" {
   depends_on = [aws_s3_bucket_policy.access_logs]
 }
 
+# Prior-release data buckets (var.audited_data_buckets). Same
+# target and prefix scheme as the data bucket above, so one Athena table over
+# s3-access-logs/ reads both. The delivery statement in
+# access_logs_bucket_policy already admits any source bucket in this account.
+resource "aws_s3_bucket_logging" "audited" {
+  for_each = toset(var.audited_data_buckets)
+
+  bucket        = each.value
+  target_bucket = aws_s3_bucket.access_logs.id
+  target_prefix = "s3-access-logs/${each.value}/"
+
+  # The data bucket already has aws_s3_bucket_logging.data; a second logging
+  # resource on the same bucket would fight it on every apply.
+  lifecycle {
+    precondition {
+      condition     = each.value != var.globus_s3_destination_bucket
+      error_message = "audited_data_buckets must not include globus_s3_destination_bucket; the data bucket is audited already."
+    }
+  }
+
+  depends_on = [aws_s3_bucket_policy.access_logs]
+}
+
 # Repointed off the SSE-KMS bucket, where it has silently delivered nothing
 # since April.
 resource "aws_s3_bucket_logging" "finops" {
@@ -563,12 +586,17 @@ locals {
   cloudtrail_state_bucket = coalesce(var.terraform_state_bucket, "${local.bucket_prefix}-terraform-state")
 
   # The reprocess-audit buckets (audit_buckets.tf) hold the same subject data as
-  # the data and metrics buckets, so they carry the same access record.
-  cloudtrail_data_bucket_arns = concat([
-    "arn:aws:s3:::${var.globus_s3_destination_bucket}/",
-    "arn:aws:s3:::${local.metrics_bucket}/",
-    "arn:aws:s3:::${local.cloudtrail_state_bucket}/",
-  ], [for b in values(local.audit_buckets) : "arn:aws:s3:::${b}/"])
+  # the data and metrics buckets, so they carry the same access record; so do the
+  # prior-release data buckets in var.audited_data_buckets.
+  cloudtrail_data_bucket_arns = concat(
+    [
+      "arn:aws:s3:::${var.globus_s3_destination_bucket}/",
+      "arn:aws:s3:::${local.metrics_bucket}/",
+      "arn:aws:s3:::${local.cloudtrail_state_bucket}/",
+    ],
+    [for b in values(local.audit_buckets) : "arn:aws:s3:::${b}/"],
+    [for b in var.audited_data_buckets : "arn:aws:s3:::${b}/"],
+  )
 }
 
 resource "aws_cloudtrail" "this" {
@@ -607,6 +635,15 @@ resource "aws_cloudtrail" "this" {
       equals = ["Management"]
     }
   }
+
+  # No network-activity selector for the S3 gateway endpoint: gateway endpoints
+  # do not emit those events. #1236 added one (eventCategory NetworkActivity,
+  # eventSource s3, vpcEndpointId = aws_vpc_endpoint.s3) and it recorded nothing
+  # from 15:22 to 16:40 CST on 2026-12-25, while the Prefect worker, which it did
+  # not exclude, made 102 S3 calls through the endpoint (data events, same trail
+  # files). AWS's documentation says only "VPC endpoints", and every example is
+  # an interface endpoint. Interface endpoints are unaffected by this finding.
+  # The endpoint-policy allowlist (POA&M R-3.1.3b) has to come from elsewhere.
 
   # CreateTrail checks the bucket policy grants CloudTrail write, and nothing in
   # the arguments above references the policy, so on a fresh install the two were

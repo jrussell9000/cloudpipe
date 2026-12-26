@@ -38,7 +38,11 @@ if _METRICS_PATH not in sys.path:
     sys.path.insert(0, _METRICS_PATH)
 
 # E402 is expected and required: this resolves only via the sys.path insert above.
-from compactor import RAW_PREFIXES, compact_date  # type: ignore[import-not-found]  # noqa: E402
+from compactor import (  # type: ignore[import-not-found]  # noqa: E402
+    RAW_PREFIXES,
+    READ_WORKERS,
+    compact_date,
+)
 
 log = logging.getLogger(__name__)
 
@@ -47,8 +51,12 @@ log = logging.getLogger(__name__)
 def compact_day_task(bucket: str, region: str, dt: str, tables: list[str]) -> dict:
     logger = get_run_logger()
     import boto3
+    from botocore.config import Config
 
-    s3 = boto3.client("s3", region_name=region)
+    # One connection per read thread. boto3's default pool is 10, so with 32
+    # threads urllib3 discards the extras and logs "Connection pool is full"
+    # all through a large day: harmless, but noise and needless reconnects.
+    s3 = boto3.client("s3", region_name=region, config=Config(max_pool_connections=READ_WORKERS))
     result = compact_date(s3, bucket, region, dt, tables=tables)
     logger.info("Compacted dt=%s: %s", dt, result)
     return result

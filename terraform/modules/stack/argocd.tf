@@ -57,7 +57,20 @@ resource "helm_release" "argocd" {
         # is cluster access: set this back to "true" in argocd-cm, or use
         # `argocd admin` commands, which run on the kubeconfig.
         admin.enabled: "false"
+        # Sessions end after 24 hours at most (NIST 800-171 3.1.11; SSP §6.1.1).
+        # An ArgoCD SSO session IS the Dex-issued ID token, so idTokens bounds it,
+        # and the web UI never refreshes it. The CLI does (`argocd account
+        # session-token`), with a Dex refresh token whose absolute lifetime is
+        # unlimited unless set, hence absoluteLifetime. 24h is Dex's default for
+        # idTokens, stated so the limit is defined rather than inherited. The
+        # same Dex also issues the external-mode tokens for Argo Workflows,
+        # Prefect and Grafana; their own session lifetimes are set in their
+        # values files.
         dex.config: |
+          expiry:
+            idTokens: "24h"
+            refreshTokens:
+              absoluteLifetime: "24h"
           connectors:
             - type: oidc
               id: ${local.dex_connector.id}

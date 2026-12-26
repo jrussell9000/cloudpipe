@@ -1,4 +1,4 @@
-FROM ghcr.io/prefix-dev/pixi:0.84.1 AS build
+FROM ghcr.io/prefix-dev/pixi:0.84.2 AS build
 
 # Same-release security upgrade (NIST SP 800-171 SI-2, finding N1) — same treatment,
 # and for the same reason, as images/afni/Dockerfile: the Ubuntu 24.04 pixi base ships

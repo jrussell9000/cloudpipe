@@ -26,12 +26,19 @@ resource "kubernetes_network_policy_v1" "argo_workflows_default_deny" {
   depends_on = [data.kubernetes_namespace_v1.ready]
 }
 
-# Allow egress on UDP and TCP 53 for DNS.
-# Pods resolve names through the kube-dns ClusterIP (172.20.0.10), which lives
-# in the EKS service CIDR — not the VPC CIDR and not selectable by namespace.
-# A namespace_selector only matches pod IPs and silently breaks external DNS
-# lookups (e.g. ssm.<region>.amazonaws.com). Allowing port 53 to any
-# destination is safe; the dedicated port is restriction enough.
+# Allow egress on UDP and TCP 53 for DNS, to the cluster's resolvers only.
+#
+# Pods resolve names through the kube-dns ClusterIP (172.20.0.10). Egress is
+# judged BEFORE kube-proxy's DNAT (see allow-egress-rds below), so the rule has
+# to admit the Service CIDR; a namespace_selector matches pod IPs only and
+# silently breaks every lookup. The VPC CIDR covers the CoreDNS pod IPs and the
+# VPC resolver (.2) in case a lookup is ever judged after DNAT.
+#
+# This used to admit 53 to 0.0.0.0/0, on the theory that the port was
+# restriction enough. It is not: a pod that can reach any resolver on the
+# internet can tunnel data out over DNS without touching CoreDNS (NIST
+# 800-171 3.13.6, POA&M R-3.1.3c). Lookups through CoreDNS still reach the VPC
+# resolver, which is where a Route 53 DNS Firewall would apply.
 resource "kubernetes_network_policy_v1" "argo_workflows_egress_dns" {
   metadata {
     name      = "allow-egress-dns"
@@ -51,7 +58,12 @@ resource "kubernetes_network_policy_v1" "argo_workflows_egress_dns" {
       }
       to {
         ip_block {
-          cidr = "0.0.0.0/0"
+          cidr = var.service_cidr
+        }
+      }
+      to {
+        ip_block {
+          cidr = var.vpc_cidr
         }
       }
     }
@@ -60,13 +72,37 @@ resource "kubernetes_network_policy_v1" "argo_workflows_egress_dns" {
   depends_on = [data.kubernetes_namespace_v1.ready]
 }
 
-# Allow HTTPS egress (443) to both VPC-internal targets (kube-apiserver, RDS via
-# Secrets Manager) and external targets (S3 via Gateway endpoint).
+# Allow HTTPS egress (443) to the cluster and to S3 in this region, and nowhere
+# else. Every pod in the namespace gets this; the two that need the internet get
+# allow-egress-internet-https below as well.
 #
-# The S3 VPC endpoint is a Gateway type (route-table based), so from a NetworkPolicy
-# perspective the destination IPs are still S3's public ranges. Restricting to
-# vpc_cidr alone would block S3 access. 0.0.0.0/0:443 is required until the S3
-# Gateway endpoint is replaced with an Interface endpoint (M5 finding).
+#   - Service CIDR: the kube-apiserver through `kubernetes.default` (egress is
+#     judged before DNAT, so the ClusterIP is what the rule sees).
+#   - VPC CIDR: the API server's ENIs and the interface endpoints.
+#   - The S3 gateway endpoint's managed prefix list. A gateway endpoint is a
+#     route, not an address in the VPC, so S3 traffic leaves for S3's public
+#     ranges; the prefix list is exactly the set of ranges that route covers.
+#     This is why 443 used to be 0.0.0.0/0, and why that was never necessary.
+#
+# Measured before this was narrowed (2026-12-23, CloudTrail for 12/01 and 12/22,
+# lookup-events for 12/14-17): the runner role made 236,497 S3 calls, every one
+# through the gateway endpoint, and no AWS API call at all through the NAT. Its
+# only other call, SSM GetParameter, comes from https_ingress.py on an ingress
+# node, which the internet rule covers. Nothing in images/ fetches at runtime.
+#
+# KNOWN FAILURE MODE: AWS occasionally adds ranges to the S3 prefix list. The
+# data source picks them up at the next plan, but until that is applied a pod
+# whose S3 name resolves into a new range times out. If S3 calls from this
+# namespace start timing out while other namespaces are fine, plan this module
+# first.
+data "aws_ec2_managed_prefix_list" "s3" {
+  name = "com.amazonaws.${var.region}.s3"
+}
+
+locals {
+  s3_prefix_cidrs = sort([for e in data.aws_ec2_managed_prefix_list.s3.entries : e.cidr])
+}
+
 resource "kubernetes_network_policy_v1" "argo_workflows_egress_https" {
   metadata {
     name      = "allow-egress-https"
@@ -74,6 +110,66 @@ resource "kubernetes_network_policy_v1" "argo_workflows_egress_https" {
   }
   spec {
     pod_selector {}
+    policy_types = ["Egress"]
+    egress {
+      ports {
+        port     = "443"
+        protocol = "TCP"
+      }
+      to {
+        ip_block {
+          cidr = var.service_cidr
+        }
+      }
+      to {
+        ip_block {
+          cidr = var.vpc_cidr
+        }
+      }
+      dynamic "to" {
+        for_each = local.s3_prefix_cidrs
+        content {
+          ip_block {
+            cidr = to.value
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [data.kubernetes_namespace_v1.ready]
+}
+
+# Internet HTTPS for the only two workloads here that need it. Everything else
+# in the namespace, every pod that reads or writes derivatives included, is held
+# to allow-egress-https above.
+#
+#   https-transfer  Globus Auth and Transfer, the NBDC source's HTTPS server and
+#                   SSM, from ingress-nodepool (globus-transfer template). Selected
+#                   by the step label the template already sets, so no template
+#                   change goes with this. The destinations are not stable
+#                   addresses, so this stays 0.0.0.0/0, bounded instead by the
+#                   node pool's isolation (ADR 021) and, once R-3.1.3b lands, by
+#                   the S3 gateway endpoint's policy.
+#   argo-server     The SSO token exchange with var.oidc_issuer_url.
+#
+# The label is set by the WorkflowTemplate, so anyone who can submit a workflow
+# can claim it. Submitters are operators today; if that changes, select on the
+# node pool instead.
+resource "kubernetes_network_policy_v1" "argo_workflows_egress_internet_https" {
+  for_each = {
+    "ingress-step" = { "cloudpipe.io/step" = "https-transfer" }
+    "argo-server"  = { "app.kubernetes.io/name" = "argo-workflows-server" }
+  }
+
+  metadata {
+    name      = "allow-egress-internet-https-${each.key}"
+    namespace = var.namespace
+  }
+  spec {
+    pod_selector {
+      match_labels = each.value
+    }
     policy_types = ["Egress"]
     egress {
       ports {

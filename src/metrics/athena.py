@@ -307,6 +307,10 @@ _UNION_COLUMNS = {
         # replaced. See CostAllocation.
         "source",
         "scraped_total_cost_usd",
+        # Schema 1.4+, billed ("cur") rows only; NULL on Kubecost rows.
+        "idle_cost_usd",
+        "bill_complete",
+        "split_weights_version",
         "pipeline",
         "completed_at",
     ],
@@ -339,6 +343,19 @@ _UNION_COLUMNS = {
         # Schema 1.2+: the EC2 instance the pod was matched to (#1060).
         "node_instance_id",
         "scrape_age_days",
+        # Schema 1.3+: "kubecost" | "cur". The rest are billed rows only.
+        "source",
+        "idle_cost_usd",
+        "attribution",
+        "request_source",
+        "bill_complete",
+        "split_weights_version",
+        "label_source",
+        "main_cpu_core_seconds",
+        "main_cpu_efficiency",
+        "main_mem_mean_gb",
+        "main_mem_peak_gb",
+        "main_mem_peak_ratio",
         "pipeline",
         "completed_at",
     ],

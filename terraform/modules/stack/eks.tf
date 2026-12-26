@@ -123,7 +123,8 @@ module "eks" {
     # NOTE this is NOT the EKS control-plane log types (`enabled_log_types`
     # above). Those are api/audit/authenticator at 365-day KMS-encrypted
     # retention and are a stated NIST 800-171 control
-    # (tools/nist-800-171-assessment.md, item H1) — they stay.
+    # (cloudpipe-nist-800-171:program/archive/nist-800-171-assessment-2026-08-16.md,
+    # item H1) — they stay.
     #
     # Cluster metrics still come from Prometheus → Grafana, which is what the
     # dashboards in gitops/apps/grafana/ actually read. If ContainerInsights is

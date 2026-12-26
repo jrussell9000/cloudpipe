@@ -172,6 +172,10 @@ oauth2-proxy:
     # render, sync and then fail at sign-in.
     scope: "openid profile email"
     cookie-secure: "true"
+    # The session cookie ends 24 hours after sign-in (NIST 800-171 3.1.11; SSP
+    # §6.1.1); oauth2-proxy's default is 168h. cookie-refresh stays at its
+    # default of 0, so nothing extends a session past that.
+    cookie-expire: "24h"
     skip-provider-button: "true"
     pass-access-token: "true"
     pass-user-headers: "true"

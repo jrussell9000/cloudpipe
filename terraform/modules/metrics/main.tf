@@ -29,17 +29,23 @@ locals {
   # partition_projection below — every prefix here needs a matching
   # aws_glue_catalog_table resource; nothing discovers them automatically.
   metric_prefixes = {
-    func_qc           = "s3://${var.bucket}/metrics/func-preproc/"
-    surface_sample    = "s3://${var.bucket}/metrics/surface-sample/"
-    anat_qc           = "s3://${var.bucket}/metrics/anat-qc/"
-    fsqc_qc           = "s3://${var.bucket}/metrics/fsqc-qc/"
-    tissue_masks      = "s3://${var.bucket}/metrics/tissue-masks/"
-    registration_qc   = "s3://${var.bucket}/metrics/registration/"
-    workflow_runs     = "s3://${var.bucket}/metrics/workflow-runs/"
-    costs             = "s3://${var.bucket}/metrics/costs/"
-    pod_costs         = "s3://${var.bucket}/metrics/pod-costs/"
-    step_outcomes     = "s3://${var.bucket}/metrics/step-outcomes/"
-    subject_manifests = "s3://${var.bucket}/metrics/subject-manifests/"
+    func_qc         = "s3://${var.bucket}/metrics/func-preproc/"
+    surface_sample  = "s3://${var.bucket}/metrics/surface-sample/"
+    anat_qc         = "s3://${var.bucket}/metrics/anat-qc/"
+    fsqc_qc         = "s3://${var.bucket}/metrics/fsqc-qc/"
+    tissue_masks    = "s3://${var.bucket}/metrics/tissue-masks/"
+    registration_qc = "s3://${var.bucket}/metrics/registration/"
+    workflow_runs   = "s3://${var.bucket}/metrics/workflow-runs/"
+    costs           = "s3://${var.bucket}/metrics/costs/"
+    pod_costs       = "s3://${var.bucket}/metrics/pod-costs/"
+    # The billed-cost engine's shadow and replay runs (openspec
+    # replace-kubecost-with-billed-cost D10/D11). Tables: billed_cost below.
+    costs_cur            = "s3://${var.bucket}/metrics/costs-cur/"
+    pod_costs_cur        = "s3://${var.bucket}/metrics/pod-costs-cur/"
+    costs_cur_replay     = "s3://${var.bucket}/metrics/costs-cur-replay/"
+    pod_costs_cur_replay = "s3://${var.bucket}/metrics/pod-costs-cur-replay/"
+    step_outcomes        = "s3://${var.bucket}/metrics/step-outcomes/"
+    subject_manifests    = "s3://${var.bucket}/metrics/subject-manifests/"
   }
 
   # Partition projection parameters, one map per prefix, merged into each
@@ -1180,7 +1186,9 @@ resource "aws_glue_catalog_table" "pod_costs_compacted" {
     # version missing from this enum is not a projected partition, so its rows
     # return zero with a SUCCESS status rather than an error. That is why 1.2
     # must be APPLIED before the scraper that emits it reaches the flow runner.
-    "projection.schema_version.values" = "1.0,1.1,1.2"
+    # 1.3 adds the billed-cost columns (source "cur"); the Kubecost scraper
+    # stays on 1.2.
+    "projection.schema_version.values" = "1.0,1.1,1.2,1.3"
   })
 
   partition_keys {
@@ -1322,6 +1330,67 @@ resource "aws_glue_catalog_table" "pod_costs_compacted" {
       type = "int"
     }
     columns {
+      # Schema 1.3+. "kubecost" | "cur"; NULL on older rows, which are all
+      # Kubecost: read as COALESCE(source, 'kubecost'). Every column below is
+      # NULL on Kubecost rows.
+      name = "source"
+      type = "string"
+    }
+    columns {
+      # Schema 1.3+. The pod's share of unrequested instance capacity, inside
+      # total_cost_usd.
+      name = "idle_cost_usd"
+      type = "double"
+    }
+    columns {
+      # Schema 1.3+. How the pod was placed on an instance (ip_overlap,
+      # instance_name, evicted_unbilled), or why it could not be (no_host_node,
+      # unparsed_host_node, no_launch_record, no_overlap, ambiguous).
+      name = "attribution"
+      type = "string"
+    }
+    columns {
+      # Schema 1.3+. resources_duration (Argo's) | imputed | none.
+      name = "request_source"
+      type = "string"
+    }
+    columns {
+      name = "bill_complete"
+      type = "boolean"
+    }
+    columns {
+      name = "split_weights_version"
+      type = "string"
+    }
+    columns {
+      # Schema 1.3+. Where step, phase and session came from: snapshot |
+      # borrowed (from the Kubecost row, replay only) | missing.
+      name = "label_source"
+      type = "string"
+    }
+    columns {
+      # Schema 1.3+. The main container's own usage from cloudpipe-usage.sh;
+      # NULL until a pod runs under the wrapper.
+      name = "main_cpu_core_seconds"
+      type = "double"
+    }
+    columns {
+      name = "main_cpu_efficiency"
+      type = "double"
+    }
+    columns {
+      name = "main_mem_mean_gb"
+      type = "double"
+    }
+    columns {
+      name = "main_mem_peak_gb"
+      type = "double"
+    }
+    columns {
+      name = "main_mem_peak_ratio"
+      type = "double"
+    }
+    columns {
       name = "pipeline"
       type = "string"
     }
@@ -1346,10 +1415,11 @@ resource "aws_glue_catalog_table" "costs_compacted" {
     # duckdb_query.py already relies on for the raw costs table via
     # union_by_name=true.
     #
-    # 1.3 adds source + scraped_total_cost_usd (reconstructed rows). A version
-    # outside this enum is not a projected partition and its records return
-    # nothing at all, so this must be bumped with the dataclass.
-    "projection.schema_version.values" = "1.0,1.1,1.2,1.3"
+    # 1.3 adds source + scraped_total_cost_usd (reconstructed rows); 1.4 the
+    # billed-cost columns (source "cur"). A version outside this enum is not a
+    # projected partition and its records return nothing at all, so this must
+    # be bumped with the dataclass.
+    "projection.schema_version.values" = "1.0,1.1,1.2,1.3,1.4"
   })
 
   partition_keys {
@@ -1421,6 +1491,26 @@ resource "aws_glue_catalog_table" "costs_compacted" {
       # Schema 1.3+ — what a reconstructed row replaced; NULL otherwise.
       name = "scraped_total_cost_usd"
       type = "double"
+    }
+    columns {
+      # Schema 1.4+, billed (source "cur") rows only; NULL on Kubecost rows.
+      # The share of the instances' unrequested capacity, already inside
+      # total_cost_usd.
+      name = "idle_cost_usd"
+      type = "double"
+    }
+    columns {
+      # Schema 1.4+, billed rows only. False when a pod's instance-day lacks a
+      # CUR line for some whole clock hour it ran; such a row is held, not
+      # final.
+      name = "bill_complete"
+      type = "boolean"
+    }
+    columns {
+      # Schema 1.4+, billed rows only. The split_weights.VERSION the cost was
+      # divided with.
+      name = "split_weights_version"
+      type = "string"
     }
     columns {
       name = "pipeline"
@@ -2041,7 +2131,7 @@ resource "aws_glue_catalog_table" "costs" {
     ser_de_info {
       serialization_library = "org.openx.data.jsonserde.JsonSerDe"
       parameters = {
-        paths                   = "completed_at,cpu_cost_usd,date,gpu_cost_usd,memory_cost_usd,pipeline,scrape_age_days,schema_version,scraped_total_cost_usd,source,subject,total_adjustment_usd,total_cost_usd,workflow_name"
+        paths                   = "bill_complete,completed_at,cpu_cost_usd,date,gpu_cost_usd,idle_cost_usd,memory_cost_usd,pipeline,schema_version,scrape_age_days,scraped_total_cost_usd,source,split_weights_version,subject,total_adjustment_usd,total_cost_usd,workflow_name"
         "ignore.malformed.json" = "true"
       }
     }
@@ -2099,6 +2189,26 @@ resource "aws_glue_catalog_table" "costs" {
       type = "double"
     }
     columns {
+      # Schema 1.4+, billed (source "cur") rows only; NULL on Kubecost rows.
+      # The share of the instances' unrequested capacity, already inside
+      # total_cost_usd.
+      name = "idle_cost_usd"
+      type = "double"
+    }
+    columns {
+      # Schema 1.4+, billed rows only. False when a pod's instance-day lacks a
+      # CUR line for some whole clock hour it ran; such a row is held, not
+      # final.
+      name = "bill_complete"
+      type = "boolean"
+    }
+    columns {
+      # Schema 1.4+, billed rows only. The split_weights.VERSION the cost was
+      # divided with.
+      name = "split_weights_version"
+      type = "string"
+    }
+    columns {
       name = "pipeline"
       type = "string"
     }
@@ -2146,7 +2256,7 @@ resource "aws_glue_catalog_table" "pod_costs" {
     ser_de_info {
       serialization_library = "org.openx.data.jsonserde.JsonSerDe"
       parameters = {
-        paths                   = "completed_at,cpu_core_hours,cpu_cost_usd,cpu_efficiency,date,gpu_cost_usd,gpu_hours,memory_cost_usd,network_cost_usd,node,node_capacity_type,node_effective_usd_per_hour,node_instance_id,node_instance_type,node_ondemand_usd_per_hour,phase,pipeline,pod,pv_cost_usd,ram_efficiency,ram_gb_hours,runtime_minutes,schema_version,scrape_age_days,session,step,subject,total_adjustment_usd,total_cost_usd,workflow_name"
+        paths                   = "attribution,bill_complete,completed_at,cpu_core_hours,cpu_cost_usd,cpu_efficiency,date,gpu_cost_usd,gpu_hours,idle_cost_usd,label_source,main_cpu_core_seconds,main_cpu_efficiency,main_mem_mean_gb,main_mem_peak_gb,main_mem_peak_ratio,memory_cost_usd,network_cost_usd,node,node_capacity_type,node_effective_usd_per_hour,node_instance_id,node_instance_type,node_ondemand_usd_per_hour,phase,pipeline,pod,pv_cost_usd,ram_efficiency,ram_gb_hours,request_source,runtime_minutes,schema_version,scrape_age_days,session,source,split_weights_version,step,subject,total_adjustment_usd,total_cost_usd,workflow_name"
         "ignore.malformed.json" = "true"
       }
     }
@@ -2277,6 +2387,67 @@ resource "aws_glue_catalog_table" "pod_costs" {
       type = "int"
     }
     columns {
+      # Schema 1.3+. "kubecost" | "cur"; NULL on older rows, which are all
+      # Kubecost: read as COALESCE(source, 'kubecost'). Every column below is
+      # NULL on Kubecost rows.
+      name = "source"
+      type = "string"
+    }
+    columns {
+      # Schema 1.3+. The pod's share of unrequested instance capacity, inside
+      # total_cost_usd.
+      name = "idle_cost_usd"
+      type = "double"
+    }
+    columns {
+      # Schema 1.3+. How the pod was placed on an instance (ip_overlap,
+      # instance_name, evicted_unbilled), or why it could not be (no_host_node,
+      # unparsed_host_node, no_launch_record, no_overlap, ambiguous).
+      name = "attribution"
+      type = "string"
+    }
+    columns {
+      # Schema 1.3+. resources_duration (Argo's) | imputed | none.
+      name = "request_source"
+      type = "string"
+    }
+    columns {
+      name = "bill_complete"
+      type = "boolean"
+    }
+    columns {
+      name = "split_weights_version"
+      type = "string"
+    }
+    columns {
+      # Schema 1.3+. Where step, phase and session came from: snapshot |
+      # borrowed (from the Kubecost row, replay only) | missing.
+      name = "label_source"
+      type = "string"
+    }
+    columns {
+      # Schema 1.3+. The main container's own usage from cloudpipe-usage.sh;
+      # NULL until a pod runs under the wrapper.
+      name = "main_cpu_core_seconds"
+      type = "double"
+    }
+    columns {
+      name = "main_cpu_efficiency"
+      type = "double"
+    }
+    columns {
+      name = "main_mem_mean_gb"
+      type = "double"
+    }
+    columns {
+      name = "main_mem_peak_gb"
+      type = "double"
+    }
+    columns {
+      name = "main_mem_peak_ratio"
+      type = "double"
+    }
+    columns {
       name = "pipeline"
       type = "string"
     }
@@ -2287,6 +2458,65 @@ resource "aws_glue_catalog_table" "pod_costs" {
     columns {
       name = "completed_at"
       type = "string"
+    }
+  }
+}
+
+# The billed-cost engine's own tables, one per output prefix: the forward
+# shadow run (costs_cur, pod_costs_cur) and the replay of the captured window
+# (costs_cur_replay, pod_costs_cur_replay). They are separate so that no query
+# over `costs`/`pod_costs` can sum a billed row with a Kubecost row for the same
+# pod (openspec replace-kubecost-with-billed-cost D10). Raw JSON only: nothing
+# compacts them, and they go away when the billed source becomes `costs`.
+#
+# Columns and SerDe paths are copied from the raw table of the same grain, so
+# they cannot drift from it; the schema-sync tests pin that table to the
+# dataclass.
+locals {
+  billed_cost_tables = {
+    costs_cur            = aws_glue_catalog_table.costs
+    pod_costs_cur        = aws_glue_catalog_table.pod_costs
+    costs_cur_replay     = aws_glue_catalog_table.costs
+    pod_costs_cur_replay = aws_glue_catalog_table.pod_costs
+  }
+}
+
+resource "aws_glue_catalog_table" "billed_cost" {
+  for_each = local.billed_cost_tables
+
+  database_name = aws_glue_catalog_database.metrics.name
+  name          = each.key
+
+  table_type = "EXTERNAL_TABLE"
+
+  parameters = merge(local.partition_projection[each.key], {
+    "classification"        = "json"
+    "compressionType"       = "none"
+    "typeOfData"            = "file"
+    "ignore.malformed.json" = "true"
+  })
+
+  partition_keys {
+    name = "dt"
+    type = "string"
+  }
+
+  storage_descriptor {
+    location      = local.metric_prefixes[each.key]
+    input_format  = "org.apache.hadoop.mapred.TextInputFormat"
+    output_format = "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat"
+
+    ser_de_info {
+      serialization_library = "org.openx.data.jsonserde.JsonSerDe"
+      parameters            = each.value.storage_descriptor[0].ser_de_info[0].parameters
+    }
+
+    dynamic "columns" {
+      for_each = each.value.storage_descriptor[0].columns
+      content {
+        name = columns.value.name
+        type = columns.value.type
+      }
     }
   }
 }

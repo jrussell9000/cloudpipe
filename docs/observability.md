@@ -513,6 +513,20 @@ version provenance already documented in `RegistrationQC`'s docstring in
 `src/metrics/schemas.py`, since there's no crawler to auto-discover new
 columns on `*_compacted` tables.
 
+**Types are inferred, with one correction.** pyarrow types each column by its
+values, so on a day when every value of a `double` column is integral (a `0`
+GPU cost on every workflow, say) the column is inferred as INT64. Athena fails
+every read of such a column with `HIVE_BAD_DATA`. The compactor therefore casts
+any integer column that the Glue table declares `double` to float64
+(`compactor.cast_to_declared`). That is the only mismatch it corrects, because
+it is the only one Athena cannot read: INT64 under a Glue `int` reads fine, and
+so does an all-null column. The Prefect worker has no Glue access, so the
+declarations ship as `src/metrics/glue_double_columns.py`, generated from
+`terraform/modules/metrics/main.tf`. After changing a `double` column on any
+`*_compacted` table, run `pixi run python scripts/gen_glue_double_columns.py`;
+`tests/metrics/test_glue_double_columns.py` fails until you do. Files written
+before the cast are rewritten by `scripts/recast_compacted.py`.
+
 **Idempotent, no delete needed.** The output key
 (`metrics/compacted/{table}/dt={date}/schema_version={version}/part-0000.parquet`)
 is fully determined by `(table, dt, schema_version)`, with exactly one file

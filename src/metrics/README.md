@@ -44,18 +44,23 @@ prefix's last segment with hyphens → underscores.
 | Prefix | Table | Grain |
 |--------|-------|-------|
 | `metrics/func-preproc/` | `func_preproc` | Per BOLD run |
+| `metrics/surface-sample/` | `surface_sample` | Per BOLD run |
 | `metrics/anat-qc/` | `anat_qc` | Per subject × session |
 | `metrics/fsqc-qc/` | `fsqc_qc` | Per subject × session (the other half of anatomical QC) |
+| `metrics/tissue-masks/` | `tissue_masks` | Per subject × session |
 | `metrics/registration/` | `registration` | Per registration step |
 | `metrics/workflow-runs/` | `workflow_runs` | Per Argo workflow |
 | `metrics/costs/` | `costs` | Per workflow per report date — **divide by `COUNT(DISTINCT workflow_name)`, never by subject** |
 | `metrics/pod-costs/` | `pod_costs` | Per pod per report date (cost by pipeline component) |
 | `metrics/step-outcomes/` | `step_outcomes` | Per step (per run where the step is per-run) |
 | `metrics/subject-manifests/` | `subject_manifests` | Per subject per workflow |
+| `metrics/costs-cur/`, `metrics/pod-costs-cur/` | `costs_cur`, `pod_costs_cur` | As `costs` / `pod_costs`: billed-cost rows from the forward shadow run |
+| `metrics/costs-cur-replay/`, `metrics/pod-costs-cur-replay/` | `costs_cur_replay`, `pod_costs_cur_replay` | As `costs` / `pod_costs`: billed-cost rows from the replay of past dates |
 
-That is **nine** prefixes — the authoritative list is `local.metric_prefixes` in
-`terraform/modules/metrics/main.tf`. Each has a Parquet `{table}_compacted`
-counterpart built nightly.
+The authoritative list is `local.metric_prefixes` in
+`terraform/modules/metrics/main.tf`. Each prefix has a Parquet `{table}_compacted`
+counterpart built nightly, except the four billed-cost ones (`src/metrics/billed_cost.py`),
+which are kept apart from `costs` / `pod_costs` until the billed source replaces Kubecost.
 
 File naming (every prefix is now partitioned by write date under `dt=YYYY-MM-DD/`):
 ```

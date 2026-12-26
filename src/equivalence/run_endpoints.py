@@ -20,7 +20,10 @@ Where the files are:
   gated on that session's `_bench_complete.json`.
 
 The template mask is TemplateFlow's `tpl-MNI152NLin2009cAsym_res-02_desc-brain_mask`,
-checked against its SHA-256 so a different file cannot stand in for it.
+checked against its SHA-256 so a different file cannot stand in for it. The digest is
+that of S3 version `Lh6YaFu_aEmX8DArVqamB8AH5mHDXTx0` (published 2025-11-13). The key's
+latest object since 2026-12-15 holds the same voxels in another encoding, and its digest
+differs (images/equivalence/Dockerfile).
 
     python -m equivalence.run_endpoints --bucket <b> --draw <draw.csv> --from 1 --to 30 \\
         --template-mask tpl-MNI152NLin2009cAsym_res-02_desc-brain_mask.nii.gz \\

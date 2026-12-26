@@ -4,9 +4,9 @@ Prefect flow: kubecost-cost-scraper
 Runs nightly at 02:00 UTC to fetch yesterday's per-subject cost allocations
 from the in-cluster Kubecost API and write CostAllocation JSON records to S3.
 A second deployment of this flow, kubecost-day1-refresh, re-reads yesterday at
-12:00 UTC with the settled re-scrape, drift probe and gap detector off: by then
-Kubecost has finished building the day's node assets, so far more pods can be
-matched to their EC2 instance (#1060; see prefect/prefect.yaml).
+12:00 and 22:00 UTC with the settled re-scrape, drift probe and gap detector
+off: by then Kubecost has finished building the day's node assets, so far more
+pods can be matched to their EC2 instance (#1060; see prefect/prefect.yaml).
 
 Scrapes the same window at two grains: CostAllocation per workflow into
 metrics/costs/, and PodCost per pod into metrics/pod-costs/ — the latter
@@ -26,6 +26,8 @@ Requires:
   - The Prefect worker SA to have S3 write access to {bucket}/metrics/costs/*
     and {bucket}/metrics/pod-costs/* (the worker policy is bucket-wide, so the
     new prefix needed no IAM change)
+  - `cloudtrail:LookupEvents` for the launch capture, which writes
+    snapshots/ec2-instances/ (src/metrics/instance_launches.py)
 
 Deployment:
   Scheduled via Prefect deployment (see prefect/prefect.yaml).
@@ -62,6 +64,7 @@ from cost_gaps import (  # type: ignore[import-not-found]  # noqa: E402
     has_gap,
     scan_recent_days,
 )
+from instance_launches import capture_missing  # type: ignore[import-not-found]  # noqa: E402
 from kubecost_drift_probe import probe_and_upload  # type: ignore[import-not-found]  # noqa: E402
 from kubecost_scraper import (  # type: ignore[import-not-found]  # noqa: E402
     KUBECOST_BASE,
@@ -221,6 +224,36 @@ def probe_task(bucket: str, region: str, base_url: str, lookback_days: int) -> i
     return n
 
 
+@task(name="capture-instance-launches")
+def capture_instance_launches(bucket: str, region: str, budget_s: float) -> list[dict]:
+    """Write every uncaptured day of EC2 launches and ends to snapshots/ec2-instances/.
+
+    The billed-cost engine (openspec replace-kubecost-with-billed-cost) maps each
+    pod's node to its instance from these, and CloudTrail keeps them only 90 days, so
+    a day this never captures is a day no pod on it can be attributed. Each run
+    therefore backfills every missing day still in retention, oldest first.
+
+    Throttling and the time budget end the capture early WITHOUT failing (the rest
+    waits for the next night). Any other error fails this task, which the flow
+    surfaces at the end, after the cost scrape has run, so a lost permission alerts
+    rather than quietly letting days expire. No Prefect retries: a re-run re-lists
+    what is captured and carries on, which is what tomorrow's run does anyway.
+    """
+    logger = get_run_logger()
+    written = capture_missing(
+        boto3.client("s3", region_name=region),
+        boto3.client("cloudtrail", region_name=region),
+        bucket,
+        budget_s=budget_s,
+    )
+    logger.info(
+        "Captured instance launches for %d day(s): %s",
+        len(written),
+        ", ".join(f"{w['dt']} ({w['records']} rec, {w['throttles']} throttled)" for w in written),
+    )
+    return written
+
+
 class CostGapDetected(RuntimeError):
     """A report-date has pod activity Kubecost did not bill, or billed far short of."""
 
@@ -278,6 +311,8 @@ def kubecost_cost_scraper(
     gap_min_capture: float = DEFAULT_MIN_CAPTURE,
     gap_min_core_hours: float = DEFAULT_MIN_CORE_HOURS,
     fail_on_gap: bool = True,
+    capture_launches: bool = True,
+    launch_capture_budget_s: float = 2700,
 ) -> int:
     """Fetch Kubecost allocations and write to S3 metrics/costs/.
 
@@ -330,6 +365,13 @@ def kubecost_cost_scraper(
         failure. The check itself still runs last and never aborts the scraping
         passes; this only affects the run's final state. Set False to reduce it
         to a logged warning.
+    capture_launches:
+        Capture EC2 launches and ends from CloudTrail into snapshots/ec2-instances/
+        (see capture_instance_launches). Independent of Kubecost; off on the
+        day1-refresh deployment, which would only find nothing to do.
+    launch_capture_budget_s:
+        Wall-clock cap on that capture. A full 90-day backfill is ~30 min at
+        CloudTrail's 2 requests/s; a normal night is one day, well under a minute.
 
     Returns the workflow-grain record count (not the pod count), so the flow's
     return value keeps its existing meaning for anything reading it.
@@ -372,6 +414,19 @@ def kubecost_cost_scraper(
             pairs=pairs,
             return_state=True,
         )
+
+    # Independent of every Kubecost pass, so return_state=True for the same reason as
+    # the main scrape; its failure is surfaced at the end.
+    launch_state = (
+        capture_instance_launches(
+            bucket=bucket,
+            region=region,
+            budget_s=launch_capture_budget_s,
+            return_state=True,
+        )
+        if capture_launches
+        else None
+    )
 
     if settled_rescrape and report_date is None:
         # Best-effort, same reasoning as the probe below: this rewrites records
@@ -418,6 +473,12 @@ def kubecost_cost_scraper(
     # the run is still marked Failed and still alerts — but only after the
     # settled re-scrape and the probe have run independently of it.
     n = main_state.result(raise_on_failure=True)
+
+    # Then the launch capture: a non-throttle failure (a lost IAM grant, say) must
+    # alert, because every night it goes unnoticed a day of launches ages out of
+    # CloudTrail's 90 days for good. Throttling never reaches here (see the task).
+    if launch_state is not None:
+        launch_state.result(raise_on_failure=True)
 
     # A gap is escalated only once the scrape itself is known to have succeeded, so
     # the run's failure reason is never the downstream symptom of an upstream failure.

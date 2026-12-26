@@ -1,5 +1,6 @@
 # ---------------------------------------------------------------------------
-# Reprocess-audit bucket pairs (openspec/changes/add-reprocess-audit, task 1.1)
+# Reprocess-audit bucket pairs (spec audit-isolation; change archived as
+# openspec/changes/archive/2026-12-21-add-reprocess-audit, task 1.1)
 # ---------------------------------------------------------------------------
 #
 # The audit re-runs the production `cloudpipe` template, fresh, on a sample of
